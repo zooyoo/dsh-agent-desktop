@@ -1,98 +1,47 @@
-# dsh-agent-desktop · SPEC
+# dsh-agent-desktop 接口与验收约定
 
-> 把 [vercel-labs/agent-desktop](https://github.com/vercel-labs/agent-desktop) 的 CLI 封成 DSH 插件，
-> 让 Agent 直接调用（不走沙盒子进程，因此不需要每次授权）。
->
-> 作者：Coding Agent · 实现方：Cursor · 验收方：Coding Agent
+## 插件入口
 
-## 1. 目标
+`package.json` 声明 DSH 版本范围、ESM 入口及组合包补丁。插件保留原有 `0.2.x` 版本范围，新增 `^0.3.0-rc.1`。`cordis.patch.yml` 插入同名插件，`id` 和 `name` 均为 `dsh-agent-desktop`。
 
-DSH 插件 `dsh-agent-desktop`，暴露若干工具操作本机 GUI。**插件本身不含任何 UI 自动化逻辑**，
-只做：参数校验 → 调用 `agent-desktop` CLI → 解析它返回的 JSON 信封 → 转成工具结果。
+- `lib/index.js` 导出 `name`、`inject = ['tools']`、`Config` 和 `apply`。`Config.cliPath` 为可选字符串。
+- `lib/register-tools.js` 通过 `defineTool` 和 `ctx.tools.register` 注册工具，由宿主管理注册生命周期。输入使用扁平的参数定义，输出含 `schema` 和 `render`。
+- `lib/cli.js` 负责查找程序、启动子进程、处理取消和解析 CLI 信封。`lib/tool-helpers.js` 负责结果转换、摘要和错误包装。
+- 插件使用 Node 内置模块和宿主共享的 `@deepseek-ai/dsh-tools`、`@deepseek-ai/schemastery`，不打包 CLI，不增加 `dependencies` 或 `optionalDependencies`。`lib/` 每个源码文件最多 400 行，`tools/` 每个构建脚本最多 600 行。
 
-CLI 输出统一形如：
+## 输入
 
-```json
-{"version":"2.6","ok":true,"command":"snapshot","data":{...}}
-{"version":"2.6","ok":false,"command":"click","error":{"code":"STALE_REF","message":"...","suggestion":"..."}}
-```
+`headed` 仅供表中最后 7 个工具使用，显式传入布尔值 `true` 才加 `--headed`。`?` 表示可选。除输入正文外，字符串参数去掉首尾空白，提供时不能为空。`ref` 使用快照或搜索返回的完整引用，如 `@s8f3k2p9:e5`。
 
-## 2. 硬性约束
-
-1. **零运行时依赖**，只用 Node 内置模块；ESM；`type: module`
-2. 插件契约：
-   - `export const name = 'dsh-agent-desktop'`
-   - `export const inject = ['tools']`
-   - `parameters` 必须是「属性名 → 定义」的扁平映射（**不是**完整 JSON Schema）
-   - 可用 type：`string` / `number` / `integer` / `boolean` / `json`
-   - `output` 必须同时有 `schema` 与 `render`，render 返回 `[{type:'text',text}]`
-3. 所有工具用 `safe()` 包裹：任何异常 → `ok:false + summary`，不抛到宿主
-4. 单文件行数上限：**`lib/**` ≤ 400 行**，`tools/**`（构建脚本）≤ 600 行
-5. 不写死用户路径（CLI 路径可配置，默认自动探测）
-
-## 3. CLI 定位
-
-查找顺序（命中即用）：
-
-1. 插件配置 `config.cliPath`
-2. 环境变量 `AGENT_DESKTOP_CLI`
-3. 常见安装位置：`%APPDATA%\npm\agent-desktop.cmd`（Windows）、`/usr/local/bin/agent-desktop`、`/opt/homebrew/bin/agent-desktop`
-4. `PATH` 中的 `agent-desktop.cmd` / `agent-desktop`
-
-找不到 → 所有工具返回 `ok:false`，summary 提示：
-`未找到 agent-desktop CLI，请先 npm i -g agent-desktop，或在插件配置里指定 cliPath`。
-
-**注意（Windows）**：必须调 `.cmd`，直接调 `agent-desktop` 会命中 `.ps1` 被执行策略拦截。
-
-## 4. 工具清单（9 个）
-
-| 工具 | 入参 | 行为 |
+| DSH 工具 | 参数 | CLI 映射 |
 |---|---|---|
-| `ad_status` | — | `status`：平台、权限、支持的 surface、版本 |
-| `ad_list_windows` | `app`（可选过滤） | `list-windows`：id / app_name / title / bounds / is_focused |
-| `ad_snapshot` | `windowId` / `surface` / `app` / `interactiveOnly`(默认 true) / `compact`(默认 true) / `maxDepth`(默认 6) | `snapshot`：返回 `snapshotId`、`refCount`、`tree`（JSON） |
-| `ad_find` | `windowId`（必填）、`query`（必填，匹配 name 的子串或 role） | `find`，返回匹配元素 `[{role, name, refId}]` |
-| `ad_click` | `ref`（必填，形如 `@sXXX:e8`） | `click` |
-| `ad_type` | `ref`（必填）、`text`（必填） | `type`（不要用 `--stdin` 以外的怪写法，直接传参即可） |
-| `ad_press` | `keys`（必填，如 `escape`、`ctrl+c`） | `press` |
-| `ad_launch` | `app`（必填）、`activate`（bool） | `launch` |
-| `ad_close_app` | `app`（必填） | `close-app` |
+| `ad_status` | 无 | `status` |
+| `ad_list_windows` | `app?` | `list-windows`，可加 `--app` |
+| `ad_snapshot` | `windowId?`、`surface?`、`app?`、`interactiveOnly?`、`compact?`、`maxDepth?` | `snapshot`，默认加 `-i --compact --max-depth=6`，允许深度为 0 至 255 的整数 |
+| `ad_find` | `windowId`、`query`、`by?` | `find --window-id`，`by` 可取 `role` 或 `text`。省略时常见角色走 `--role`，其余走 `--text` |
+| `ad_click` | `ref` | `click` |
+| `ad_type` | `ref`、`text` | `type <ref> --stdin`，非空正文最多 10,000 个 UTF-8 字节，原样写入并关闭输入管道 |
+| `ad_press` | `keys` | `press -- <keys>` |
+| `ad_launch` | `app`、`activate?` | `launch`，显式传入 `activate: true` 时加 `--activate` |
+| `ad_close_app` | `app` | `close-app`，不强制退出 |
 
-### 通用出参
+## 调用与输出
 
-`{ ok, command, cliVersion?, data?, error?, summary }`
+按 `cliPath`、`AGENT_DESKTOP_CLI` 的顺序读取首个非空设置，路径无效即停止。均为空时按 [README](README.md#找不到-cli-时) 所列位置查找。只运行定位到的可执行文件，不拼接 shell 命令。一个工具调用最多启动一次 CLI，不自动打开系统菜单。
 
-- CLI 返回 `ok:false` → 插件也返回 `ok:false`，`summary` 里带 `error.code` 与 `error.suggestion`
-- 子进程超时（默认 30s，snapshot 可放宽到 60s）→ `ok:false` + 「CLI 超时，可能是目标窗口无响应」
+默认子进程超时 30 秒，`snapshot` 和 `launch` 为 60 秒。宿主工具超时另留 2 秒用于回传结果。子进程接收宿主的 `signal`，标准输出和标准错误各限制为 32 MiB。
 
-## 5. 关键行为
+- 经插件执行的结果必含布尔值 `ok`、CLI 命令名 `command` 和字符串 `summary`。DSH 的参数预校验可在进入插件前拒绝不符合类型的调用。
+- `protocolVersion` 来自 CLI 信封的 `version`。`ad_status` 额外用 `data.version` 填充 `cliVersion`。其他命令不为获取版本再启动一次 CLI。
+- 成功时 `data` 携带操作结果。`ad_snapshot` 保留原始数据，在顶层和 `data` 中提供 `snapshotId` 和 `refCount`。文本视图仅展示摘要，按深度优先顺序最多列出 20 个具名元素。观察不完整时提示调用方。
+- `ad_find.data` 为 `{role, name, refId}` 数组，顶层另有 `totalMatches` 和 `truncated`。若有 `snapshotId` 和 `complete` 也一并保留。`--text` 可匹配名称、值、标题或描述，具体取决于 CLI。
+- 失败时保留 CLI 的 `error` 和恢复建议。对于 `STALE_REF`、`SNAPSHOT_NOT_FOUND` 和 `WINDOW_NOT_FOUND`，提示重新观察。非零退出且信封声称成功时按执行失败处理。
+- 本地错误区分 `INVALID_ARGS`、`CLI_NOT_FOUND`、`SPAWN_ERROR`、`EXEC_ERROR`、`OUTPUT_LIMIT`、`PARSE_ERROR`、`TIMEOUT`、`ABORTED` 和 `TOOL_ERROR`。取消或超时后先检查实际界面，避免重复操作。
 
-1. **ref 会过期**：CLI 返回 `STALE_REF` / `WINDOW_NOT_FOUND` 时，summary 必须明确提示
-   「ref 属于快照，请重新 ad_snapshot 后再操作」——不要自动重试（可能误点）。
-2. **`ad_snapshot` 的输出可能很大**：`tree` 原样返回，但 `render` 里只打印摘要
-   （snapshotId、refCount、前 20 个有名字的元素），完整 JSON 交给工具结果的 data 字段。
-3. **不自动加 `--headed`**：默认保持无焦点干扰。需要物理输入时由调用方显式传 `headed:true`
-   （`ad_snapshot` / `ad_click` 等工具保留该参数并透传）。
-4. **不自动打开 shell surface**（开始菜单等）——已知跨进程会失效，工具里不提供该操作。
+## 验收与发布
 
-## 6. 测试（`test/selftest.mjs`）
-
-不依赖 mock，直接对真实 CLI 跑（本机已安装 1.2.0）：
-
-1. 注册工具数 = 9
-2. `ad_status` → `ok:true` 且 `data.platform === 'windows'`
-3. `ad_list_windows` → `ok:true` 且至少 1 个窗口，字段含 `id`/`app_name`
-4. `ad_snapshot{surface:'taskbar'}` → `ok:true` 且 `refCount > 0`，`snapshotId` 非空
-5. **负面**：`ad_click{ref:'@invalid'}` → `ok:false`，summary 里有可读原因（不抛错）
-6. **负面**：`ad_find` 传不存在的 windowId → `ok:false`
-
-无 CLI 环境（CI）时：1 通过、2~6 打印 `SKIP` 并继续（不得 fail）。
-
-## 7. 交付
-
-- `package.json` / `cordis.patch.yml`（`- insert: [{ id: dsh-agent-desktop, name: dsh-agent-desktop }]`）
-- `lib/index.js`（name/inject/apply）、`lib/cli.js`（定位+执行+解析）、`lib/register-tools.js`
-- `test/selftest.mjs`
-- `tools/release.mjs`（照抄 dsh-steam 的九道闸门，工具名换成本项目的 9 个）
-- `README.md`（安装、配置、9 个工具说明、Windows 注意事项）
-- 版本 `0.1.0`
+1. `npm test` 运行 `test/*.test.mjs` 及 `test/selftest.mjs`。单元测试独立覆盖命令参数、输入管道、取消、异常退出、快照及搜索结果，不向真实应用发送操作。
+2. 只读自检检查注册清单和非法引用。存在 CLI 时继续验证状态、窗口、无效目标，并在支持任务栏的 Windows 环境检查快照。自动查找不到 CLI 时打印 `SKIP`，显式提供无效环境变量时自检失败。
+3. `test/support.mjs` 在可访问 DSH 安装目录的宿主运行时中检查版本、补丁、工具注册、卸载和输出格式。普通 Node 无法读取 Desktop 的 `app.asar` 时使用替代实现，输出 `SDK=stub`。真实宿主运行方式见 README。
+4. `tools/release.mjs` 依次校验版本、依赖、语法、测试、工具清单、发布文件内容和 Git 状态，再打包解压验收、写入清单。源码和解压产物应注册完全相同的 9 个工具。解包后逐文件比对 SHA-256 和文件集合。
+5. 有 `.git` 时要求工作区干净，`HEAD` 有对应 `v<版本号>` 标签。`ALLOW_UNTAGGED=1` 仅跳过标签检查。无 `.git` 的源码副本跳过 Git 检查。发布保留当前压缩包和版本号最高的三个压缩包，两者有重叠时只保留一份。

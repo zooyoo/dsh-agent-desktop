@@ -5,85 +5,76 @@
  * 任一校验失败 → 退出码 1，且不产出 manifest（tgz 也不会落到项目根）。
  */
 
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import {
   copyFileSync,
-  cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { dirname, join, relative, sep } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
+import { EXPECTED_TOOLS, verifyPlugin } from '../test/support.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const NODE = process.execPath;
 const PKG_NAME = 'dsh-agent-desktop';
 
-/** SPEC §4 规定的工具名（顺序无关；共 9 个）。 */
-const REQUIRED_TOOLS = new Set([
-  'ad_status',
-  'ad_list_windows',
-  'ad_snapshot',
-  'ad_find',
-  'ad_click',
-  'ad_type',
-  'ad_press',
-  'ad_launch',
-  'ad_close_app',
-]);
+const ROOT_FILES = ['package.json', 'README.md', 'LICENSE', 'cordis.patch.yml'];
 
-/** MAJOR.MINOR.PATCH only —— 拒绝 -rc / -final 等后缀。 */
-const STRICT_SEMVER = /^\d+\.\d+\.\d+$/;
+/** 发布版本只允许三段无前导零的数字。 */
+const STRICT_SEMVER = /^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}$/;
 
-const PATH_LEAK = /[A-Za-z]:\\Users\\/;
+const PATH_LEAK = /[A-Za-z]:[\\/]+Users[\\/]+/i;
 const SECRET_LEAK = /sk-[A-Za-z0-9]{16,}/;
 
 function fail(check, how) {
-  console.error(`\n❌ 校验失败：${check}`);
-  console.error(`   怎么修：${how}`);
-  process.exit(1);
+  throw new Error(`校验失败：${check}\n   怎么修：${how}`);
 }
 
-function sha256File(filePath) {
-  const hash = createHash('sha256');
-  hash.update(readFileSync(filePath));
-  return hash.digest('hex');
+function sha256(content) {
+  return createHash('sha256').update(content).digest('hex');
 }
 
-function listLibJs(root = ROOT) {
-  const libDir = join(root, 'lib');
-  return readdirSync(libDir)
-    .filter((f) => f.endsWith('.js'))
-    .map((f) => join(libDir, f))
-    .sort();
-}
-
-/** 递归列出目录下所有文件（相对 posix 风格路径）。 */
-function listFilesRecursive(dir, base = dir) {
-  const out = [];
-  for (const name of readdirSync(dir, { withFileTypes: true })) {
-    const full = join(dir, name.name);
-    if (name.isDirectory()) out.push(...listFilesRecursive(full, base));
-    else out.push(relative(base, full).split(sep).join('/'));
+/** 文件名统一为相对路径，拒绝把指向包外的链接带入发布物。 */
+function listFiles(dir) {
+  const files = [];
+  for (const entry of readdirSync(dir, { recursive: true, withFileTypes: true })) {
+    if (entry.isDirectory()) continue;
+    const file = relative(dir, join(entry.parentPath, entry.name)).split(sep).join('/');
+    if (!entry.isFile()) fail(`不是普通文件：${file}`, '移除符号链接或特殊文件后重试');
+    files.push(file);
   }
-  return out.sort();
+  return files.sort();
 }
 
-function run(cmd, args, opts = {}) {
-  return spawnSync(cmd, args, {
-    cwd: ROOT,
-    encoding: 'utf8',
-    env: process.env,
-    ...opts,
-  });
+function packageFiles() {
+  for (const file of ROOT_FILES) {
+    if (!lstatSync(join(ROOT, file), { throwIfNoEntry: false })?.isFile()) {
+      fail(`缺少发布必需文件：${file}`, '补齐后再跑 release');
+    }
+  }
+  const libDir = join(ROOT, 'lib');
+  if (!lstatSync(libDir, { throwIfNoEntry: false })?.isDirectory()) {
+    fail('缺少 lib 目录', '确认实现代码在 lib/');
+  }
+  return [...ROOT_FILES, ...listFiles(libDir).map((file) => `lib/${file}`)].sort();
+}
+
+function run(cmd, args, cwd = ROOT) {
+  try {
+    return execFileSync(cmd, args, { cwd, env: process.env, encoding: 'utf8', stdio: 'pipe' });
+  } catch (err) {
+    const detail = [err.stdout, err.stderr || err.message].filter(Boolean).join('\n').trim();
+    fail(`${cmd} ${args.join(' ')} 失败`, `检查命令及以下输出后重试。\n${detail}`);
+  }
 }
 
 function loadPackage() {
@@ -94,12 +85,13 @@ function loadPackage() {
   } catch (err) {
     fail('无法读取 package.json', `确认 ${pkgPath} 是合法 JSON：${err.message}`);
   }
+  if (pkg?.name !== PKG_NAME) fail('package.json.name 与发布名不一致', `应为 ${PKG_NAME}`);
   return pkg;
 }
 
 function checkVersion(pkg) {
-  const version = String(pkg.version ?? '');
-  if (!STRICT_SEMVER.test(version)) {
+  const { version } = pkg;
+  if (typeof version !== 'string' || !STRICT_SEMVER.test(version)) {
     fail(
       `package.json.version「${version}」不是合法的 MAJOR.MINOR.PATCH`,
       '改成纯数字三段，例如 0.1.0；不要带 -rc1 / -final / -new 等后缀',
@@ -110,96 +102,45 @@ function checkVersion(pkg) {
 }
 
 function checkDependencies(pkg) {
-  const deps = pkg.dependencies;
-  if (deps && typeof deps === 'object' && Object.keys(deps).length > 0) {
-    fail(
-      `dependencies 非空：${Object.keys(deps).join(', ')}`,
-      'SPEC 要求零运行时依赖；删掉 dependencies，只允许 Node 内置模块（peerDependencies 可保留）',
-    );
-  }
-}
-
-function checkSyntax() {
-  const files = listLibJs();
-  if (files.length === 0) {
-    fail('lib/ 下没有 .js 文件', '确认实现代码在 lib/');
-  }
-  for (const file of files) {
-    const r = run(NODE, ['--check', file]);
-    if (r.status !== 0) {
-      fail(
-        `node --check 失败：${relative(ROOT, file)}`,
-        `修复语法错误后重试。stderr:\n${r.stderr || r.stdout || '(无输出)'}`,
-      );
+  for (const field of ['dependencies', 'optionalDependencies']) {
+    const deps = pkg[field];
+    if (deps === undefined) continue;
+    if (!deps || typeof deps !== 'object' || Array.isArray(deps) || Object.keys(deps).length) {
+      fail(`${field} 必须为空对象或省略`, 'SPEC 要求零运行时依赖，可保留 peerDependencies');
     }
   }
-  return files;
 }
 
-function checkSelftest() {
+function checkSyntax(paths) {
+  const files = paths.filter((path) => /\.[cm]?js$/i.test(path));
+  if (files.length === 0) {
+    fail('lib/ 下没有 JavaScript 文件', '确认实现代码在 lib/');
+  }
+  for (const file of files) run(NODE, ['--check', file]);
+}
+
+function checkTests() {
   const started = Date.now();
-  const r = run(NODE, ['test/selftest.mjs']);
-  const finishedAt = new Date().toISOString();
-  const elapsedMs = Date.now() - started;
-  const stdout = r.stdout ?? '';
-  const stderr = r.stderr ?? '';
-
-  if (r.status !== 0) {
-    fail(
-      'test/selftest.mjs 未通过',
-      `修好自检后再发布。exit=${r.status}\n${stdout}\n${stderr}`,
-    );
-  }
-
-  const m = stdout.match(/注册的工具:\s*(.+)/);
-  if (!m) {
-    fail(
-      '自检 stdout 里找不到「注册的工具: …」行',
-      '确认 selftest 仍打印该行，且脚本能解析到工具名列表',
-    );
-  }
-  const toolNames = m[1]
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean)
-    .sort();
-
+  const tests = readdirSync(join(ROOT, 'test'))
+    .filter((file) => file.endsWith('.test.mjs'))
+    .sort()
+    .map((file) => `test/${file}`);
+  if (!tests.length) fail('没有找到单元测试', '确认 test/*.test.mjs 存在');
+  run(NODE, ['--test', ...tests]);
+  const selftest = run(NODE, ['test/selftest.mjs']);
   return {
-    toolNames,
     tests: {
-      cmd: 'node test/selftest.mjs',
+      cmd: 'node --test test/*.test.mjs && node test/selftest.mjs',
       passed: true,
-      finishedAt,
+      cliSkipped: /\bSKIP\b/.test(selftest),
+      finishedAt: new Date().toISOString(),
     },
-    elapsedMs,
+    elapsedMs: Date.now() - started,
   };
 }
 
-function checkToolNames(toolNames) {
-  const got = new Set(toolNames);
-  const missing = [...REQUIRED_TOOLS].filter((t) => !got.has(t));
-  const extra = toolNames.filter((t) => !REQUIRED_TOOLS.has(t));
-  if (missing.length || extra.length || got.size !== REQUIRED_TOOLS.size) {
-    fail(
-      `工具名集合与 SPEC §4 不一致：实际=[${toolNames.join(', ')}]`,
-      `必须恰好是这 ${REQUIRED_TOOLS.size} 个（顺序无关）：${[...REQUIRED_TOOLS].sort().join(', ')}` +
-        (missing.length ? `\n缺少：${missing.join(', ')}` : '') +
-        (extra.length ? `\n多余：${extra.join(', ')}` : ''),
-    );
-  }
-  return [...REQUIRED_TOOLS].sort();
-}
-
 function git(args) {
-  try {
-    return execFileSync('git', args, { cwd: ROOT, encoding: 'utf8' }).trimEnd();
-  } catch (err) {
-    const detail = [err?.stderr, err?.stdout, err?.message].filter(Boolean).join('\n').trim();
-    fail(
-      `git ${args.join(' ')} 失败`,
-      `确认本机已装 git 且仓库可读。详情：\n${detail || '(无输出)'}`,
-    );
-  }
+  return run('git', args).trimEnd();
 }
 
 /**
@@ -246,237 +187,102 @@ function checkGitConsistency(version) {
   console.log(`✓ [7/9] Git 一致性：工作区干净，HEAD 有 ${expected}`);
 }
 
-function scanLeaks() {
-  const targets = [...listLibJs(), join(ROOT, 'README.md')].filter((p) => existsSync(p));
-
+/** 校验所有待发布文件，并保存当时的摘要供解包后比对。 */
+function scanFiles(files) {
   const hits = [];
-  for (const file of targets) {
-    const text = readFileSync(file, 'utf8');
-    const lines = text.split(/\r?\n/);
-    lines.forEach((line, i) => {
-      if (PATH_LEAK.test(line)) {
-        hits.push({
-          file: relative(ROOT, file),
-          line: i + 1,
-          kind: '本机绝对路径',
-          sample: line.trim().slice(0, 120),
-        });
-      }
-      if (SECRET_LEAK.test(line)) {
-        hits.push({
-          file: relative(ROOT, file),
-          line: i + 1,
-          kind: '疑似密钥',
-          sample: line.trim().slice(0, 120),
-        });
-      }
+  const hashes = new Map();
+  for (const file of files) {
+    const content = readFileSync(join(ROOT, file));
+    hashes.set(file, sha256(content));
+    content.toString('utf8').split(/\r?\n/).forEach((line, i) => {
+      if (PATH_LEAK.test(line)) hits.push(`${file}:${i + 1} [本机绝对路径]`);
+      if (SECRET_LEAK.test(line)) hits.push(`${file}:${i + 1} [疑似密钥]`);
     });
   }
   if (hits.length) {
-    const detail = hits
-      .map((h) => `  - ${h.file}:${h.line} [${h.kind}] ${h.sample}`)
-      .join('\n');
-    fail(
-      `扫描到禁止内容（本机路径 / 疑似密钥）共 ${hits.length} 处`,
-      `删掉或改掉以下命中后再发布：\n${detail}`,
-    );
+    fail(`扫描到禁止内容共 ${hits.length} 处`, `检查以下位置后重试。\n${hits.join('\n')}`);
   }
+  return hashes;
 }
 
-function stagePackage() {
-  const required = ['package.json', 'README.md', 'LICENSE', 'cordis.patch.yml', 'lib'];
-  for (const name of required) {
-    if (!existsSync(join(ROOT, name))) {
-      fail(`缺少发布必需文件：${name}`, '补齐后再跑 release');
+async function buildAndVerify(staging, tgzName, hashes) {
+  for (const file of hashes.keys()) {
+    const dest = join(staging, 'package', file);
+    mkdirSync(dirname(dest), { recursive: true });
+    copyFileSync(join(ROOT, file), dest);
+  }
+  // 使用相对路径，避免部分 tar 实现将 Windows 盘符视为远程主机。
+  run('tar', ['-czf', tgzName, 'package'], staging);
+  const extractDir = join(staging, 'unpacked');
+  mkdirSync(extractDir);
+  run('tar', ['-xzf', tgzName, '-C', 'unpacked'], staging);
+
+  const pkgRoot = join(extractDir, 'package');
+  const packed = new Set(listFiles(extractDir));
+  const files = [];
+  for (const [path, expected] of hashes) {
+    if (!packed.delete(`package/${path}`)) {
+      fail(`打包产物缺少 package/${path}`, '检查打包目录和 tar 参数');
+    }
+    const content = readFileSync(join(pkgRoot, path));
+    const digest = sha256(content);
+    if (digest !== expected) {
+      fail(`打包产物与校验时的文件内容不一致：${path}`, '检查构建期间是否有文件改动');
+    }
+    files.push({ path, bytes: content.length, sha256: digest });
+  }
+  if (packed.size) fail('打包产物包含额外文件', [...packed].join('\n'));
+
+  const pkg = JSON.parse(readFileSync(join(pkgRoot, 'package.json'), 'utf8'));
+  if (`${pkg.name}-${pkg.version}.tgz` !== tgzName) {
+    fail('打包产物的名称或版本与文件名不一致', '检查构建期间 package.json 是否被修改');
+  }
+  const entries = Array.isArray(pkg.files)
+    ? pkg.files.map((entry) => String(entry).replace(/^\.\//, '').replace(/\/$/, ''))
+    : [];
+  if (!entries.includes('lib') || !entries.includes('cordis.patch.yml')) {
+    fail('package.json.files 缺少插件入口', '将 lib 和 cordis.patch.yml 加入发布白名单');
+  }
+  for (const entry of entries) {
+    if (!hashes.has(entry) && !files.some(({ path }) => path.startsWith(`${entry}/`))) {
+      fail(`打包产物缺少 package.json.files 条目：${entry}`, '检查发布白名单与打包文件是否一致');
     }
   }
 
-  const staging = mkdtempSync(join(tmpdir(), `${PKG_NAME}-release-`));
-  const pkgDir = join(staging, 'package');
-  mkdirSync(pkgDir, { recursive: true });
-
-  for (const name of ['package.json', 'README.md', 'LICENSE', 'cordis.patch.yml']) {
-    copyFileSync(join(ROOT, name), join(pkgDir, name));
-  }
-  cpSync(join(ROOT, 'lib'), join(pkgDir, 'lib'), { recursive: true });
-
-  return { staging, pkgDir };
+  const { tools, sdk } = await verifyPlugin(pkgRoot);
+  const verify = { packedSmoke: true, toolCount: tools.size, sdk };
+  console.log(`✓ [8/9] 打包 + 产物冒烟：${pkg.name}@${pkg.version}，${tools.size} 个工具，SDK=${sdk}`);
+  return { files, verify };
 }
 
-function buildTgz(tgzName, pkgDir, staging) {
-  const tmpTgz = join(staging, tgzName);
-  const r = run('tar', ['-czf', tmpTgz, '-C', staging, 'package']);
-  if (r.status !== 0) {
-    fail(
-      'tar 打包失败',
-      `确认系统有 tar（Windows 10+ 自带 bsdtar）。stderr:\n${r.stderr || r.stdout || '(无输出)'}`,
-    );
-  }
-
-  const filesMeta = listFilesRecursive(pkgDir).map((relPath) => {
-    const full = join(pkgDir, relPath);
-    const st = statSync(full);
-    return {
-      path: relPath,
-      bytes: st.size,
-      sha256: sha256File(full),
-    };
-  });
-
-  return {
-    tmpTgz,
-    tgzSha: sha256File(tmpTgz),
-    tgzBytes: statSync(tmpTgz).size,
-    filesMeta,
-  };
-}
-
-async function verifyPackedArtifact(tmpTgz, pkg) {
-  const extractDir = mkdtempSync(
-    join(tmpdir(), `${PKG_NAME}-verify-${randomBytes(4).toString('hex')}-`),
-  );
-  try {
-    const untar = run('tar', ['-xzf', tmpTgz, '-C', extractDir]);
-    if (untar.status !== 0) {
-      fail(
-        '解压打包产物失败',
-        `tar -xzf 退出 ${untar.status}。stderr:\n${untar.stderr || untar.stdout || '(无输出)'}`,
-      );
-    }
-
-    const pkgRoot = join(extractDir, 'package');
-    if (!existsSync(pkgRoot)) {
-      fail('tgz 内缺少 package/ 前缀目录', '确认 tar 使用 -C staging package 打包');
-    }
-
-    const filesField = Array.isArray(pkg.files) ? pkg.files : [];
-    for (const entry of filesField) {
-      const target = join(pkgRoot, entry);
-      if (!existsSync(target)) {
-        fail(
-          `打包产物缺少 package.json.files 条目：${entry}`,
-          `检查 staging / files 白名单是否漏拷。解压目录：${pkgRoot}`,
-        );
-      }
-    }
-
-    const workspaceLib = listLibJs(ROOT).map((p) =>
-      relative(join(ROOT, 'lib'), p).split(sep).join('/'),
-    );
-    for (const rel of workspaceLib) {
-      const packed = join(pkgRoot, 'lib', rel);
-      if (!existsSync(packed)) {
-        fail(
-          `打包产物缺少 lib 模块：lib/${rel}`,
-          '确认 stagePackage 递归拷贝了整个 lib/；不要从 files 白名单里漏掉 lib',
-        );
-      }
-    }
-
-    const stubDir = join(pkgRoot, 'node_modules', '@deepseek-ai', 'dsh-tools');
-    mkdirSync(stubDir, { recursive: true });
-    writeFileSync(
-      join(stubDir, 'package.json'),
-      JSON.stringify({ name: '@deepseek-ai/dsh-tools', type: 'module', main: 'index.js' }),
-    );
-    writeFileSync(
-      join(stubDir, 'index.js'),
-      'export function defineTool(options) { return { ...options, __stub: true }; }\n',
-    );
-
-    const entry = join(pkgRoot, 'lib', 'index.js');
-    let mod;
-    try {
-      mod = await import(pathToFileURL(entry).href);
-    } catch (err) {
-      fail(
-        '无法 import 打包产物的 lib/index.js',
-        `用户安装后也会在这里炸。原因：${err?.message ?? err}`,
-      );
-    }
-
-    if (typeof mod.name !== 'string' || mod.name.trim() === '') {
-      fail('打包产物 export name 无效', 'lib/index.js 必须 export const name = 非空字符串');
-    }
-    if (!Array.isArray(mod.inject) || !mod.inject.includes('tools')) {
-      fail(
-        '打包产物 inject 缺少 tools',
-        "必须 export const inject = ['tools']，否则 cordis 报 cannot get property \"tools\" without inject",
-      );
-    }
-    if (typeof mod.apply !== 'function') {
-      fail('打包产物缺少 apply 函数', 'lib/index.js 必须 export function apply(ctx, config)');
-    }
-
-    const registered = [];
-    const ctx = {
-      tools: {
-        register(t) {
-          registered.push(t);
-          return () => {};
-        },
-      },
-      effect(_fn) {},
-    };
-    try {
-      await mod.apply(ctx, {});
-    } catch (err) {
-      fail(
-        '打包产物 apply(ctx, {}) 抛错',
-        `无服务/空配置也应能注册工具。错误：${err?.message ?? err}`,
-      );
-    }
-    if (registered.length !== REQUIRED_TOOLS.size) {
-      fail(
-        `打包产物注册工具数 ${registered.length} ≠ ${REQUIRED_TOOLS.size}`,
-        `检查 register-*.js 是否都打进包；实际：${registered.map((t) => t?.name).join(', ')}`,
-      );
-    }
-
-    return { packedSmoke: true, toolCount: registered.length };
-  } finally {
-    rmSync(extractDir, { recursive: true, force: true });
-  }
-}
-
-function writeManifest(version, tgzName, tgzSha, filesMeta, toolNames, tests, verify) {
-  const dir = join(ROOT, 'release', version);
+/** 在同一文件系统暂存两份产物。清单提交失败时恢复旧包。 */
+function publish(staging, tmpTgz, manifest) {
+  const dir = join(ROOT, 'release', manifest.version);
   mkdirSync(dir, { recursive: true });
-  const specPath = join(ROOT, 'SPEC.md');
-  if (!existsSync(specPath)) {
-    fail('缺少 SPEC.md', 'SPEC 是 L1 基线，发布前必须存在');
+  const manifestPath = join(dir, 'manifest.json');
+  const tmpManifest = join(staging, 'manifest.json');
+  writeFileSync(tmpManifest, JSON.stringify(manifest, null, 2) + '\n');
+
+  const tgzPath = join(ROOT, manifest.tgz);
+  const backup = join(staging, 'previous.tgz');
+  if (existsSync(tgzPath)) copyFileSync(tgzPath, backup);
+  renameSync(tmpTgz, tgzPath);
+  try {
+    renameSync(tmpManifest, manifestPath);
+  } catch (err) {
+    if (existsSync(backup)) renameSync(backup, tgzPath);
+    else rmSync(tgzPath, { force: true });
+    throw err;
   }
-
-  const manifest = {
-    name: PKG_NAME,
-    version,
-    builtAt: new Date().toISOString(),
-    tgz: tgzName,
-    sha256: tgzSha,
-    files: filesMeta,
-    spec: {
-      path: 'SPEC.md',
-      sha256: sha256File(specPath),
-    },
-    tests,
-    toolNames,
-    verify,
-  };
-
-  const out = join(dir, 'manifest.json');
-  writeFileSync(out, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
-  return { manifestPath: out, manifest };
+  return manifestPath;
 }
 
 function pruneOldTgz(keepVersion) {
   const re = new RegExp(`^${PKG_NAME}-(\\d+\\.\\d+\\.\\d+)\\.tgz$`);
-  const tgzFiles = readdirSync(ROOT)
-    .filter((f) => re.test(f))
-    .map((f) => {
-      const version = f.match(re)[1];
-      return { f, version, mtime: statSync(join(ROOT, f)).mtimeMs };
-    })
-    .sort((a, b) => compareSemver(b.version, a.version) || b.mtime - a.mtime);
+  const tgzFiles = readdirSync(ROOT, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && re.test(entry.name))
+    .map(({ name }) => ({ f: name, version: name.match(re)[1] }))
+    .sort((a, b) => compareSemver(b.version, a.version));
 
   const keep = new Set();
   for (const item of tgzFiles) {
@@ -502,13 +308,13 @@ function compareSemver(a, b) {
   return 0;
 }
 
-function printSummary({ version, tgzName, tgzBytes, filesMeta, tgzSha, toolNames, elapsedMs, verify }) {
+function printSummary({ version, tgz, files, sha256, toolNames, verify }, tgzBytes, elapsedMs) {
   console.log('\n—— 发布摘要 ——');
   console.log(`版本：    ${version}`);
-  console.log(`产物：    ${tgzName}（${(tgzBytes / 1024).toFixed(1)} KB，${filesMeta.length} 个文件）`);
-  console.log(`sha256：  ${tgzSha.slice(0, 12)}…`);
+  console.log(`产物：    ${tgz}（${(tgzBytes / 1024).toFixed(1)} KB，${files.length} 个文件）`);
+  console.log(`sha256：  ${sha256.slice(0, 12)}…`);
   console.log(`工具：    ${toolNames.join(', ')}`);
-  console.log(`自检耗时：${(elapsedMs / 1000).toFixed(2)} s`);
+  console.log(`测试耗时：${(elapsedMs / 1000).toFixed(2)} s`);
   console.log(`verify：  packedSmoke=${verify.packedSmoke}, toolCount=${verify.toolCount}`);
   console.log(`清单：    release/${version}/manifest.json`);
 }
@@ -519,66 +325,57 @@ async function main() {
 
   const pkg = loadPackage();
   const { version, tgzName } = checkVersion(pkg);
-  checkDependencies(pkg);
   console.log(`✓ [1/9] 版本 ${version}`);
+  checkDependencies(pkg);
   console.log(`✓ [2/9] 依赖为空`);
 
-  checkSyntax();
-  console.log(`✓ [3/9] node --check lib/*.js`);
+  const specPath = join(ROOT, 'SPEC.md');
+  if (!existsSync(specPath)) fail('缺少 SPEC.md', '发布前必须补齐 SPEC.md');
+  const spec = { path: 'SPEC.md', sha256: sha256(readFileSync(specPath)) };
+  const paths = packageFiles();
+  checkSyntax(paths);
+  console.log('✓ [3/9] node --check 递归检查 lib 下的模块');
 
-  const self = checkSelftest();
-  console.log(`✓ [4/9] 自检通过，解析到工具 ${self.toolNames.length} 个`);
+  const { tests, elapsedMs } = checkTests();
+  console.log(`✓ [4/9] 单元测试与自检通过${tests.cliSkipped ? '（SKIP 真实 CLI）' : ''}`);
 
-  const toolNames = checkToolNames(self.toolNames);
-  console.log(`✓ [5/9] 工具名集合正确（${toolNames.length}）`);
+  const { sdk } = await verifyPlugin(ROOT);
+  console.log(`✓ [5/9] 工具名集合正确（${EXPECTED_TOOLS.length}），SDK=${sdk}`);
 
-  scanLeaks();
-  console.log(`✓ [6/9] 无本机路径 / 疑似密钥泄漏`);
+  const hashes = scanFiles(paths);
+  console.log('✓ [6/9] 发布文件未发现本机路径或疑似密钥');
 
   checkGitConsistency(version);
 
-  const { staging, pkgDir } = stagePackage();
-  let built;
-  let verify;
+  const staging = mkdtempSync(join(ROOT, '.release-'));
   try {
-    built = buildTgz(tgzName, pkgDir, staging);
-    verify = await verifyPackedArtifact(built.tmpTgz, pkg);
-    console.log(`✓ [8/9] 打包 + 产物冒烟：${tgzName}，toolCount=${verify.toolCount}`);
+    const { files, verify } = await buildAndVerify(staging, tgzName, hashes);
+    const tmpTgz = join(staging, tgzName);
+    const content = readFileSync(tmpTgz);
+    const manifest = {
+      name: PKG_NAME,
+      version,
+      builtAt: new Date().toISOString(),
+      tgz: tgzName,
+      sha256: sha256(content),
+      files,
+      spec,
+      tests,
+      toolNames: EXPECTED_TOOLS,
+      verify,
+    };
 
-    copyFileSync(built.tmpTgz, join(ROOT, tgzName));
+    const manifestPath = publish(staging, tmpTgz, manifest);
+    console.log(`✓ [9/9] 写入 release/${version}/manifest.json`);
+    pruneOldTgz(version);
+    printSummary(manifest, content.length, elapsedMs);
+    console.log(`\n✅ 发布完成 → ${manifestPath}`);
   } finally {
     rmSync(staging, { recursive: true, force: true });
   }
-
-  const { manifestPath } = writeManifest(
-    version,
-    tgzName,
-    built.tgzSha,
-    built.filesMeta,
-    toolNames,
-    self.tests,
-    verify,
-  );
-  console.log(`✓ [9/9] 写入 release/${version}/manifest.json`);
-
-  pruneOldTgz(version);
-
-  printSummary({
-    version,
-    tgzName,
-    tgzBytes: built.tgzBytes,
-    filesMeta: built.filesMeta,
-    tgzSha: built.tgzSha,
-    toolNames,
-    elapsedMs: self.elapsedMs,
-    verify,
-  });
-  console.log(`\n✅ 发布完成 → ${manifestPath}`);
 }
 
 main().catch((err) => {
-  console.error(`\n❌ 发布脚本异常：${err?.message ?? err}`);
-  console.error('   怎么修：查看上方堆栈，修掉后重跑 node tools/release.mjs');
-  if (err?.stack) console.error(err.stack);
-  process.exit(1);
+  console.error(`\n❌ 发布失败：${err?.message ?? err}`);
+  process.exitCode = 1;
 });
